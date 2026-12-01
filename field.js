@@ -81,6 +81,13 @@ function onMotion(e) {
   const mag = Math.hypot(...lin);
   if (mag > st.peak) st.peak = mag;
 
+  // 스펙트럼 가로축에 쓸 샘플 레이트. 측정 중이 아니어도 필요하다.
+  if (st.prevMs != null) {
+    const hz = 1000 / Math.max(1, now - st.prevMs);
+    st.fs = st.fs ? st.fs * 0.95 + hz * 0.05 : hz;
+  }
+  st.prevMs = now;
+
   if (st.recording) st.rows.push([Math.round(now - st.t0), ...acc, ...lin, ...gyr]);
   st.live.push(st.zero ? lin.map((v, i) => v - st.zero[i]) : lin);
   if (st.live.length > 1024) st.live.shift();
@@ -141,6 +148,13 @@ function onSerialRow(cols) {
 
   const mag = Math.hypot(...lin);
   if (mag > st.peak) st.peak = mag;
+
+  // 스펙트럼 가로축에 쓸 샘플 레이트. 측정 중이 아니어도 필요하다.
+  if (st.prevMs != null) {
+    const hz = 1000 / Math.max(1, now - st.prevMs);
+    st.fs = st.fs ? st.fs * 0.95 + hz * 0.05 : hz;
+  }
+  st.prevMs = now;
 
   if (st.recording) st.rows.push([Math.round(now - st.t0), ...acc, ...lin, ...gyr]);
   st.live.push(st.zero ? lin.map((v, i) => v - st.zero[i]) : lin);
@@ -318,7 +332,6 @@ async function loadFiles(files) {
 }
 
 // ---------- 그림 ----------
-const cssv = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 function plotCloud(id, pts, name) {
   const el = document.getElementById(id); if (!el || !window.Plotly) return;
   const col = cssv('--pd');
@@ -338,65 +351,158 @@ function plotCloud(id, pts, name) {
 }
 
 
-// ---------- 실시간 점 분포 ----------
+// ---------- 실시간 그리기 ----------
 //
-// 전시장에서 멀리서도 보이도록 그린다. 꼬리의 최근 점일수록 크고 진하게,
-// 가장 최근 점은 따로 큰 마커로 찍어 "지금 여기"가 눈에 띄게 한다.
+// 전시에서 중요한 것은 "지금 얼마나 떨리는가"가 눈으로 보이는 것이다. 그래서
+// 세로 축을 고정한다. 데이터에 맞춰 축을 늘리면(자동 스케일) 가만히 있든 세게
+// 흔들든 그림이 똑같이 화면을 채워서, 정작 보여주려는 차이가 사라진다.
 //
-// 축 범위는 자동 스케일을 쓰지 않는다. 자동이면 세게 흔들든 약하게 흔들든
-// 구름이 항상 화면을 꽉 채워서 진폭 변화가 보이지 않는다. 대신 최근 진폭에
-// 맞춰 빠르게 넓히고, 조용해지면 천천히 되돌린다.
-let liveRange = 0.06;
+// 파형은 "얼마나 크게", 스펙트럼은 "어떤 속도로" 흔들리는지를 보여준다. 떨림과
+// 팔 휘두르기를 가르는 것은 크기가 아니라 주파수이므로 스펙트럼이 핵심이다.
 
+const FULL_SCALE = 0.30;        // g — 세로 축 고정값
+const BAND_LO = 3, BAND_HI = 12;
+
+const cssv = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+function fitCanvas(cv) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  if (cv.width !== w * dpr || cv.height !== h * dpr) {
+    cv.width = w * dpr; cv.height = h * dpr;
+  }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  return { g, w, h };
+}
+
+// 최근 5초 파형. 세 축을 겹쳐 그린다.
+function drawWave(pts, fs) {
+  const cv = document.getElementById('fWave'); if (!cv) return;
+  const { g, w, h } = fitCanvas(cv);
+  const mid = h / 2, half = h / 2 - 8;
+  const n = Math.max(1, Math.round(fs * 5)) || 300;
+  const win = pts.slice(-n);
+
+  g.strokeStyle = cssv('--grid'); g.lineWidth = 1;
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const y = frac * h;
+    g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke();
+  }
+  g.strokeStyle = cssv('--rule');
+  g.beginPath(); g.moveTo(0, mid); g.lineTo(w, mid); g.stroke();
+
+  if (win.length < 2) return;
+  const colors = [cssv('--pd'), cssv('--hc') || cssv('--muted'), cssv('--faint')];
+  for (let ax = 0; ax < 3; ax++) {
+    g.beginPath();
+    for (let i = 0; i < win.length; i++) {
+      const x = i / (win.length - 1) * w;
+      const y = mid - Math.max(-1, Math.min(1, win[i][ax] / FULL_SCALE)) * half;
+      i ? g.lineTo(x, y) : g.moveTo(x, y);
+    }
+    g.strokeStyle = colors[ax];
+    g.lineWidth = ax === 0 ? 2 : 1.4;
+    g.globalAlpha = ax === 0 ? 1 : 0.65;
+    g.stroke();
+  }
+  g.globalAlpha = 1;
+}
+
+// 0–20 Hz 스펙트럼. 떨림 대역을 색으로 구분하고 피크를 표시한다.
+function drawSpec(pts, fs) {
+  const cv = document.getElementById('fSpec'); if (!cv) return;
+  const { g, w, h } = fitCanvas(cv);
+  const pad = 18, base = h - pad;
+
+  let n = 1; while (n * 2 <= pts.length) n *= 2;
+  if (n < 64 || !fs) return;
+  const start = pts.length - n;
+  const pow = new Float64Array(n / 2 + 1);
+  for (let ax = 0; ax < 3; ax++) {
+    const re = new Float64Array(n), im = new Float64Array(n);
+    let mean = 0;
+    for (let i = 0; i < n; i++) mean += pts[start + i][ax];
+    mean /= n;
+    for (let i = 0; i < n; i++) {
+      const win = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1));
+      re[i] = (pts[start + i][ax] - mean) * win;
+    }
+    fft(re, im);
+    for (let k = 0; k <= n / 2; k++) pow[k] += (re[k] * re[k] + im[k] * im[k]) / (n * n);
+  }
+
+  const df = fs / n, fMax = 20;
+  const kMax = Math.min(n / 2, Math.floor(fMax / df));
+  // 세로 축도 고정한다. 파형과 같은 이유.
+  const yFull = 0.02;
+  let peakK = 0, peakV = 0;
+  for (let k = 1; k <= kMax; k++) if (pow[k] > peakV) { peakV = pow[k]; peakK = k; }
+
+  for (let k = 1; k <= kMax; k++) {
+    const f = k * df;
+    const x = f / fMax * w;
+    const bw = Math.max(1.5, w / kMax - 1);
+    const amp = Math.sqrt(pow[k] * 2);
+    const y = Math.min(1, amp / yFull) * (base - 6);
+    const inBand = f >= BAND_LO && f <= BAND_HI;
+    g.fillStyle = inBand ? cssv('--pd') : cssv('--grid');
+    g.globalAlpha = inBand ? 0.95 : 0.6;
+    g.fillRect(x - bw / 2, base - y, bw, y);
+  }
+  g.globalAlpha = 1;
+
+  // 떨림 대역 경계선과 눈금
+  g.strokeStyle = cssv('--rule'); g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0, base); g.lineTo(w, base); g.stroke();
+  g.setLineDash([3, 3]); g.strokeStyle = cssv('--faint');
+  for (const f of [BAND_LO, BAND_HI]) {
+    const x = f / fMax * w;
+    g.beginPath(); g.moveTo(x, 2); g.lineTo(x, base); g.stroke();
+  }
+  g.setLineDash([]);
+  g.fillStyle = cssv('--faint');
+  g.font = '10px system-ui, sans-serif'; g.textAlign = 'center';
+  for (const f of [0, 5, 10, 15, 20]) g.fillText(f + ' Hz', f / fMax * w, h - 4);
+
+  const label = document.getElementById('sPeak');
+  if (label) {
+    const pf = peakK * df;
+    label.textContent = peakV > 1e-9
+      ? `피크 ${pf.toFixed(1)} Hz ${pf >= 4 && pf <= 12 ? '· 떨림 대역' : '· 대역 밖'}`
+      : '\u2014';
+  }
+}
+
+// 3차원 점 분포. 축 범위는 FULL_SCALE 로 고정한다.
 function plotLive(pts) {
   const el = document.getElementById('fLivePlot');
   if (!el || !window.Plotly || !pts.length) return;
   const col = cssv('--pd');
-  const n = pts.length;
-
-  let m = 0;
-  for (const p of pts) m = Math.max(m, Math.abs(p[0]), Math.abs(p[1]), Math.abs(p[2]));
-  const target = Math.max(0.06, m * 1.2);
-  liveRange = target > liveRange ? target : liveRange * 0.96 + target * 0.04;
-  const r = liveRange;
-
-  const head = pts[n - 1];
+  const n = pts.length, r = FULL_SCALE, head = pts[n - 1];
   const size = pts.map((_, i) => 2 + 7 * Math.pow(i / Math.max(1, n - 1), 3));
   const shade = pts.map((_, i) => i / Math.max(1, n - 1));
-
   const ax = t => ({
     title: { text: t, font: { size: 11, color: cssv('--muted') } },
     gridcolor: cssv('--grid'), zerolinecolor: cssv('--rule'), showbackground: false,
-    tickfont: { size: 9, color: cssv('--faint') },
-    range: [-r, r], autorange: false,
+    tickfont: { size: 9, color: cssv('--faint') }, range: [-r, r], autorange: false,
   });
-
   Plotly.react('fLivePlot', [
-    {
-      type: 'scatter3d', mode: 'markers', name: '궤적',
+    { type: 'scatter3d', mode: 'markers', name: '궤적',
       x: pts.map(p => p[0]), y: pts.map(p => p[1]), z: pts.map(p => p[2]),
-      marker: {
-        size, sizemode: 'diameter', opacity: 0.85, color: shade,
-        colorscale: [[0, cssv('--grid')], [0.55, cssv('--rule')], [1, col]],
-        showscale: false,
-      },
-      hoverinfo: 'skip',
-    },
-    {
-      type: 'scatter3d', mode: 'markers', name: '현재',
+      marker: { size, sizemode: 'diameter', opacity: 0.85, color: shade,
+        colorscale: [[0, cssv('--grid')], [0.55, cssv('--rule')], [1, col]], showscale: false },
+      hoverinfo: 'skip' },
+    { type: 'scatter3d', mode: 'markers', name: '현재',
       x: [head[0]], y: [head[1]], z: [head[2]],
-      marker: { size: 16, color: col, opacity: 1,
-        line: { color: cssv('--bg') || '#fff', width: 2 } },
-      hovertemplate: '%{x:.3f}, %{y:.3f}, %{z:.3f} g<extra>현재</extra>',
-    },
+      marker: { size: 14, color: col, opacity: 1,
+        line: { color: cssv('--bg') || '#fff', width: 2 } }, hoverinfo: 'skip' },
   ], {
     margin: { l: 0, r: 0, t: 0, b: 0 }, paper_bgcolor: 'rgba(0,0,0,0)',
     showlegend: false, uirevision: 'live',
-    scene: {
-      xaxis: ax('X (g)'), yaxis: ax('Y'), zaxis: ax('Z'),
-      aspectmode: 'cube',
-      camera: { eye: { x: 1.45, y: 1.45, z: 1.0 } },
-    },
+    scene: { xaxis: ax('X (g)'), yaxis: ax('Y'), zaxis: ax('Z'), aspectmode: 'cube',
+      camera: { eye: { x: 1.45, y: 1.45, z: 1.0 } } },
   }, { displaylogo: false, responsive: true, displayModeBar: false });
 }
 
@@ -485,7 +591,14 @@ function tick() {
       $('#mF').textContent = b.peakHz.toFixed(2) + ' Hz';
     }
   }
-  if (el.length > 8) plotLive(el.slice(-400));
+  const fs2 = st.fs || fs || 50;
+  if (el.length > 8) {
+    drawWave(el, fs2);
+    drawSpec(el, fs2);
+    plotLive(el.slice(-400));
+  }
+  const ws = $('#wScale'); if (ws) ws.textContent = '\u00b1' + FULL_SCALE.toFixed(2) + ' g';
+  const ps = $('#pScale'); if (ps) ps.textContent = '\u00b1' + FULL_SCALE.toFixed(2) + ' g \uace0\uc815';
 }
 
 export function initField() {
@@ -502,7 +615,7 @@ export function initField() {
   dz.ondragover = e => { e.preventDefault(); dz.classList.add('over'); };
   dz.ondragleave = () => dz.classList.remove('over');
   dz.ondrop = e => { e.preventDefault(); dz.classList.remove('over'); loadFiles(e.dataTransfer.files); };
-  setInterval(tick, 120);
+  setInterval(tick, 80);
   const noMotion = typeof DeviceMotionEvent === 'undefined';
   const noSerial = !('serial' in navigator);
   if (noMotion && noSerial)
