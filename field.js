@@ -233,6 +233,7 @@ function zeroRef() {
 function start() {
   if (!$('#fPid').value.trim()) { setStatus('참가자 ID 를 입력하세요 (익명 코드).', 'bad'); return; }
   st.recording = true; st.rows = []; st.gaps = 0; st.peak = 0; st.t0 = performance.now();
+  const rbox = $('#fResult'); if (rbox) rbox.hidden = true;
   zeroRef();
   $('#fRec').disabled = true; $('#fStop').disabled = false; $('#fSave').disabled = true;
   setStatus('측정 중', 'rec');
@@ -242,6 +243,7 @@ function stop() {
   $('#fRec').disabled = false; $('#fStop').disabled = true;
   $('#fSave').disabled = !st.rows.length;
   setStatus(`측정 완료 · ${st.rows.length} 샘플`, 'ok');
+  renderResult();
 }
 
 const HEADER = ['elapsed_ms', 'acc_x_g', 'acc_y_g', 'acc_z_g',
@@ -328,6 +330,138 @@ function plotCloud(id, pts, name) {
   }, { displaylogo: false, responsive: true, displayModeBar: false });
 }
 
+
+// ---------- 실시간 점 분포 ----------
+//
+// 전시장에서 멀리서도 보이도록 그린다. 꼬리의 최근 점일수록 크고 진하게,
+// 가장 최근 점은 따로 큰 마커로 찍어 "지금 여기"가 눈에 띄게 한다.
+//
+// 축 범위는 자동 스케일을 쓰지 않는다. 자동이면 세게 흔들든 약하게 흔들든
+// 구름이 항상 화면을 꽉 채워서 진폭 변화가 보이지 않는다. 대신 최근 진폭에
+// 맞춰 빠르게 넓히고, 조용해지면 천천히 되돌린다.
+let liveRange = 0.06;
+
+function plotLive(pts) {
+  const el = document.getElementById('fLivePlot');
+  if (!el || !window.Plotly || !pts.length) return;
+  const col = cssv('--pd');
+  const n = pts.length;
+
+  let m = 0;
+  for (const p of pts) m = Math.max(m, Math.abs(p[0]), Math.abs(p[1]), Math.abs(p[2]));
+  const target = Math.max(0.06, m * 1.2);
+  liveRange = target > liveRange ? target : liveRange * 0.96 + target * 0.04;
+  const r = liveRange;
+
+  const head = pts[n - 1];
+  const size = pts.map((_, i) => 2 + 7 * Math.pow(i / Math.max(1, n - 1), 3));
+  const shade = pts.map((_, i) => i / Math.max(1, n - 1));
+
+  const ax = t => ({
+    title: { text: t, font: { size: 11, color: cssv('--muted') } },
+    gridcolor: cssv('--grid'), zerolinecolor: cssv('--rule'), showbackground: false,
+    tickfont: { size: 9, color: cssv('--faint') },
+    range: [-r, r], autorange: false,
+  });
+
+  Plotly.react('fLivePlot', [
+    {
+      type: 'scatter3d', mode: 'markers', name: '궤적',
+      x: pts.map(p => p[0]), y: pts.map(p => p[1]), z: pts.map(p => p[2]),
+      marker: {
+        size, sizemode: 'diameter', opacity: 0.85, color: shade,
+        colorscale: [[0, cssv('--grid')], [0.55, cssv('--rule')], [1, col]],
+        showscale: false,
+      },
+      hoverinfo: 'skip',
+    },
+    {
+      type: 'scatter3d', mode: 'markers', name: '현재',
+      x: [head[0]], y: [head[1]], z: [head[2]],
+      marker: { size: 16, color: col, opacity: 1,
+        line: { color: cssv('--bg') || '#fff', width: 2 } },
+      hovertemplate: '%{x:.3f}, %{y:.3f}, %{z:.3f} g<extra>현재</extra>',
+    },
+  ], {
+    margin: { l: 0, r: 0, t: 0, b: 0 }, paper_bgcolor: 'rgba(0,0,0,0)',
+    showlegend: false, uirevision: 'live',
+    scene: {
+      xaxis: ax('X (g)'), yaxis: ax('Y'), zaxis: ax('Z'),
+      aspectmode: 'cube',
+      camera: { eye: { x: 1.45, y: 1.45, z: 1.0 } },
+    },
+  }, { displaylogo: false, responsive: true, displayModeBar: false });
+}
+
+// ---------- 측정 결과 ----------
+//
+// PADS 공개 데이터에서 계산한 참고값. 진단 기준이 아니라 "어느 쪽에 가까운가"를
+// 보여주기 위한 눈금이다.
+const REF = {
+  healthy: { band: 0.009, hz: 4.0, ratio: 0.44 },
+  tremor:  { band: 0.075, hz: 6.7, ratio: 0.92 },
+};
+
+function analyse() {
+  const rows = st.rows;
+  if (rows.length < 64) return null;
+  const dur = (rows[rows.length - 1][0] - rows[0][0]) / 1000;
+  if (dur <= 0) return null;
+  const fs = (rows.length - 1) / dur;
+  const lin = rows.map(r => [r[4], r[5], r[6]]);
+  const band = bandStats(lin, fs, 3, 12);
+  const wide = bandStats(lin, fs, 0.5, 20);
+  if (!band) return null;
+  let s = 0;
+  for (const p of lin) s += p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+  let g = 0;
+  for (const r of rows) g += r[7] * r[7] + r[8] * r[8] + r[9] * r[9];
+  return {
+    n: rows.length, dur, fs,
+    rms: Math.sqrt(s / lin.length),
+    gyroRms: Math.sqrt(g / rows.length),
+    band: band.rms, hz: band.peakHz,
+    ratio: wide && wide.rms > 0 ? band.rms / wide.rms : NaN,
+  };
+}
+
+function gauge(value, lo, hi) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, (value - lo) / (hi - lo)));
+}
+
+function renderResult() {
+  const box = $('#fResult');
+  if (!box) return;
+  const a = analyse();
+  if (!a) { box.innerHTML = '<p class="rnote">샘플이 부족해 분석할 수 없습니다.</p>'; return; }
+
+  const pos = gauge(a.band, REF.healthy.band, REF.tremor.band);
+  const near = pos < 0.35 ? '건강 대조군 쪽' : pos > 0.65 ? '떨림 쪽' : '중간';
+  const inBand = a.hz >= 4 && a.hz <= 12;
+
+  box.innerHTML = `
+    <div class="rhead">
+      <div><span>떨림 대역 세기 (3–12 Hz)</span><b>${a.band.toFixed(4)} g</b></div>
+      <div><span>우세 주파수</span><b>${a.hz.toFixed(2)} Hz</b></div>
+      <div><span>대역 집중도</span><b>${Number.isFinite(a.ratio) ? (a.ratio * 100).toFixed(0) + '%' : '—'}</b></div>
+    </div>
+    <div class="rscale">
+      <div class="rbar"><i style="left:${(pos * 100).toFixed(1)}%"></i></div>
+      <div class="rends"><span>건강 대조군 ${REF.healthy.band} g</span><span>떨림 ${REF.tremor.band} g</span></div>
+      <p class="rverdict">이번 측정은 <b>${near}</b>에 가깝습니다.</p>
+    </div>
+    <ul class="rlist">
+      <li>길이 ${a.dur.toFixed(1)} 초 · ${a.n.toLocaleString()} 샘플 · 실효 ${a.fs.toFixed(1)} Hz</li>
+      <li>가속도 RMS ${a.rms.toFixed(4)} g · 자이로 RMS ${a.gyroRms.toFixed(1)} dps</li>
+      <li>우세 주파수가 ${inBand ? '떨림 대역(4–12 Hz) 안에 있습니다' :
+        '떨림 대역(4–12 Hz) <b>밖</b>입니다 — 팔을 크게 휘두르는 동작일 가능성이 큽니다'}</li>
+    </ul>
+    <p class="rnote">건강한 사람이 일부러 흔든 동작과 환자의 떨림은 다릅니다.
+      이 수치는 전시 설명을 위한 참고값이며 <b>진단이 아닙니다</b>.</p>`;
+  box.hidden = false;
+}
+
 function tick() {
   const el = st.live;
   const dur = st.recording ? (performance.now() - st.t0) / 1000 : 0;
@@ -344,7 +478,7 @@ function tick() {
       $('#mF').textContent = b.peakHz.toFixed(2) + ' Hz';
     }
   }
-  if (el.length > 8) plotCloud('fLivePlot', el.slice(-600), '실시간');
+  if (el.length > 8) plotLive(el.slice(-400));
 }
 
 export function initField() {
@@ -361,7 +495,7 @@ export function initField() {
   dz.ondragover = e => { e.preventDefault(); dz.classList.add('over'); };
   dz.ondragleave = () => dz.classList.remove('over');
   dz.ondrop = e => { e.preventDefault(); dz.classList.remove('over'); loadFiles(e.dataTransfer.files); };
-  setInterval(tick, 200);
+  setInterval(tick, 120);
   const noMotion = typeof DeviceMotionEvent === 'undefined';
   const noSerial = !('serial' in navigator);
   if (noMotion && noSerial)
