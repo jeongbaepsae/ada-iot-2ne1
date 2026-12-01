@@ -190,7 +190,14 @@ async function serialConnect() {
     return;
   }
   try {
-    const port = await navigator.serial.requestPort();
+    // 전에 권한을 준 포트가 있으면 선택 창 없이 바로 연다. 전시장에서 페이지를
+    // 새로고침할 때마다 대화상자를 누르지 않아도 된다. Arduino(0x2341)를 먼저
+    // 보고, 없으면 USB 포트 아무거나, 그것도 없으면 그때 선택 창을 띄운다.
+    const known = await navigator.serial.getPorts();
+    const usb = known.filter(p => p.getInfo().usbVendorId != null);
+    const port = usb.find(p => p.getInfo().usbVendorId === 0x2341)
+      || usb[0]
+      || await navigator.serial.requestPort();
     await port.open({ baudRate: SERIAL_BAUD });
     serialPort = port;
     serialStopped = false;
