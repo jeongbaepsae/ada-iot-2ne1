@@ -108,6 +108,111 @@ async function connect() {
   }
 }
 
+
+// ---------- 아두이노 (Web Serial) ----------
+//
+// 보드가 내보내는 10열 CSV 를 읽어 DeviceMotion 과 같은 경로로 흘려보낸다.
+//   elapsed_ms,acc_x_g,acc_y_g,acc_z_g,gyro_x_dps,gyro_y_dps,gyro_z_dps,angle_x_deg,angle_y_deg,angle_z_deg
+//
+// 보드는 중력이 포함된 가속도만 준다. 저역통과로 중력 방향을 추정해 빼서 lin_* 열을
+// 만든다. 이렇게 하면 st.live / st.rows 아래의 그래프·대역 지표·CSV 저장이 전부
+// 그대로 동작한다.
+//
+// Web Serial 은 HTTPS(배포 페이지) 또는 localhost 에서, Chrome/Edge 에서만 쓸 수 있다.
+
+const SERIAL_BAUD = 115200;
+const GRAVITY_ALPHA = 0.98;          // 약 0.2 Hz 차단 — 중력만 남긴다
+let serialPort = null;
+let serialStopped = false;
+let gravity = null;
+
+function onSerialRow(cols) {
+  const now = performance.now();
+  if (st.lastMs != null && now - st.lastMs > 40) st.gaps++;
+  st.lastMs = now;
+
+  const acc = [cols[1], cols[2], cols[3]];
+  const gyr = [cols[4], cols[5], cols[6]];
+
+  gravity = gravity
+    ? gravity.map((g, i) => GRAVITY_ALPHA * g + (1 - GRAVITY_ALPHA) * acc[i])
+    : acc.slice();
+  const lin = acc.map((v, i) => v - gravity[i]);
+
+  const mag = Math.hypot(...lin);
+  if (mag > st.peak) st.peak = mag;
+
+  if (st.recording) st.rows.push([Math.round(now - st.t0), ...acc, ...lin, ...gyr]);
+  st.live.push(st.zero ? lin.map((v, i) => v - st.zero[i]) : lin);
+  if (st.live.length > 1024) st.live.shift();
+}
+
+async function readSerialLoop(port) {
+  const decoder = new TextDecoderStream();
+  port.readable.pipeTo(decoder.writable).catch(() => {});
+  const reader = decoder.readable.getReader();
+  let buf = '', accepted = 0, dropped = 0;
+  try {
+    while (!serialStopped) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line || line[0] === '#' || line[0] === 'e') continue;   // 진단·헤더 줄
+        const cols = line.split(',').map(Number);
+        // 보드가 바쁠 때 줄이 붙거나 잘려 들어온다. 10열이 온전한 줄만 쓴다.
+        if (cols.length !== 10 || cols.some(v => !Number.isFinite(v))) { dropped++; continue; }
+        onSerialRow(cols);
+        if (++accepted === 1) {
+          st.connected = true;
+          setStatus('아두이노 수신 중', 'ok');
+          $('#fRec').disabled = false;
+          $('#fZero').disabled = false;
+        }
+      }
+      if (accepted && accepted % 500 === 0 && dropped)
+        setStatus(`아두이노 수신 중 · 손실 ${(dropped / (accepted + dropped) * 100).toFixed(0)}%`, 'ok');
+    }
+  } catch (err) {
+    setStatus('시리얼 읽기 중단: ' + err.message, 'bad');
+  } finally {
+    try { reader.releaseLock(); } catch (e) { /* 이미 해제됨 */ }
+  }
+}
+
+async function serialConnect() {
+  if (serialPort) { await serialDisconnect(); return; }
+  if (!('serial' in navigator)) {
+    setStatus('이 브라우저에 Web Serial 이 없습니다. Chrome 또는 Edge 에서 여세요.', 'bad');
+    return;
+  }
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: SERIAL_BAUD });
+    serialPort = port;
+    serialStopped = false;
+    gravity = null;
+    setStatus('포트 열림 — 보드 리셋을 기다리는 중', '');
+    $('#fSerial').textContent = '아두이노 해제';
+    readSerialLoop(port);
+  } catch (err) {
+    setStatus(err.name === 'NotFoundError' ? '포트를 선택하지 않았습니다.' : err.message, 'bad');
+  }
+}
+
+async function serialDisconnect() {
+  serialStopped = true;
+  if (serialPort) { try { await serialPort.close(); } catch (e) { /* 이미 닫힘 */ } }
+  serialPort = null;
+  gravity = null;
+  st.connected = false;
+  $('#fSerial').textContent = '아두이노 연결';
+  setStatus('아두이노 연결 해제', '');
+}
+
 function setStatus(text, kind) {
   const el = $('#fStatus');
   el.textContent = text;
@@ -246,6 +351,7 @@ export function initField() {
   st.live = [];
   $('#fSid').value = 'S-' + new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
   $('#fConnect').onclick = connect;
+  $('#fSerial').onclick = serialConnect;
   $('#fZero').onclick = zeroRef;
   $('#fRec').onclick = start;
   $('#fStop').onclick = stop;
@@ -256,5 +362,10 @@ export function initField() {
   dz.ondragleave = () => dz.classList.remove('over');
   dz.ondrop = e => { e.preventDefault(); dz.classList.remove('over'); loadFiles(e.dataTransfer.files); };
   setInterval(tick, 200);
-  if (typeof DeviceMotionEvent === 'undefined') setStatus('이 환경에는 DeviceMotion 이 없습니다.', 'bad');
+  const noMotion = typeof DeviceMotionEvent === 'undefined';
+  const noSerial = !('serial' in navigator);
+  if (noMotion && noSerial)
+    setStatus('이 환경에는 DeviceMotion 도 Web Serial 도 없습니다.', 'bad');
+  else if (noMotion)
+    setStatus('기기 내장 센서는 없습니다. 아두이노 연결을 쓰세요.', '');
 }
