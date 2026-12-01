@@ -130,7 +130,6 @@ async function connect() {
 const SERIAL_BAUD = 115200;
 const GRAVITY_ALPHA = 0.98;          // 약 0.2 Hz 차단 — 중력만 남긴다
 let serialPort = null;
-let serialStopped = false;
 let gravity = null;
 
 function onSerialRow(cols) {
@@ -161,23 +160,34 @@ function onSerialRow(cols) {
   if (st.live.length > 1024) st.live.shift();
 }
 
+// 읽기 루프의 정리(teardown)는 까다롭다. port.readable 은 pipeTo 가 락을 잡고
+// 있어서, 그 락을 풀기 전에 port.close() 를 부르면 조용히 실패한다. 그러면 포트가
+// 열린 채로 남아 다음 연결이 아무것도 받지 못한다. 그래서 중단 신호 → 리더 취소 →
+// 파이프 종료 대기 → close 순서를 지키고, 각 단계를 await 한다.
+let serialAbort = null;
+let serialReader = null;
+let serialPipe = null;
+
 async function readSerialLoop(port) {
+  serialAbort = new AbortController();
   const decoder = new TextDecoderStream();
-  port.readable.pipeTo(decoder.writable).catch(() => {});
-  const reader = decoder.readable.getReader();
+  serialPipe = port.readable
+    .pipeTo(decoder.writable, { signal: serialAbort.signal })
+    .catch(() => { /* abort 시 정상적으로 reject 된다 */ });
+  serialReader = decoder.readable.getReader();
+
   let buf = '', accepted = 0, dropped = 0;
   try {
-    while (!serialStopped) {
-      const { value, done } = await reader.read();
+    for (;;) {
+      const { value, done } = await serialReader.read();
       if (done) break;
       buf += value;
       let nl;
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
-        if (!line || line[0] === '#' || line[0] === 'e') continue;   // 진단·헤더 줄
+        if (!line || line[0] === '#' || line[0] === 'e') continue;
         const cols = line.split(',').map(Number);
-        // 보드가 바쁠 때 줄이 붙거나 잘려 들어온다. 10열이 온전한 줄만 쓴다.
         if (cols.length !== 10 || cols.some(v => !Number.isFinite(v))) { dropped++; continue; }
         onSerialRow(cols);
         if (++accepted === 1) {
@@ -191,9 +201,7 @@ async function readSerialLoop(port) {
         setStatus(`아두이노 수신 중 · 손실 ${(dropped / (accepted + dropped) * 100).toFixed(0)}%`, 'ok');
     }
   } catch (err) {
-    setStatus('시리얼 읽기 중단: ' + err.message, 'bad');
-  } finally {
-    try { reader.releaseLock(); } catch (e) { /* 이미 해제됨 */ }
+    if (err.name !== 'AbortError') setStatus('시리얼 읽기 중단: ' + err.message, 'bad');
   }
 }
 
@@ -205,17 +213,20 @@ async function serialConnect() {
   }
   try {
     // 전에 권한을 준 포트가 있으면 선택 창 없이 바로 연다. 전시장에서 페이지를
-    // 새로고침할 때마다 대화상자를 누르지 않아도 된다. Arduino(0x2341)를 먼저
-    // 보고, 없으면 USB 포트 아무거나, 그것도 없으면 그때 선택 창을 띄운다.
+    // 새로고침할 때마다 대화상자를 누르지 않아도 된다.
     const known = await navigator.serial.getPorts();
     const usb = known.filter(p => p.getInfo().usbVendorId != null);
     const port = usb.find(p => p.getInfo().usbVendorId === 0x2341)
       || usb[0]
       || await navigator.serial.requestPort();
+
+    // 앞선 세션이 남겨둔 열린 포트일 수 있다. 닫고 다시 연다.
+    try { await port.close(); } catch (e) { /* 닫혀 있으면 무시 */ }
     await port.open({ baudRate: SERIAL_BAUD });
+
     serialPort = port;
-    serialStopped = false;
     gravity = null;
+    st.live = [];
     setStatus('포트 열림 — 보드 리셋을 기다리는 중', '');
     $('#fSerial').textContent = '아두이노 해제';
     readSerialLoop(port);
@@ -225,131 +236,26 @@ async function serialConnect() {
 }
 
 async function serialDisconnect() {
-  serialStopped = true;
-  if (serialPort) { try { await serialPort.close(); } catch (e) { /* 이미 닫힘 */ } }
-  serialPort = null;
-  gravity = null;
-  st.connected = false;
-  $('#fSerial').textContent = '아두이노 연결';
-  setStatus('아두이노 연결 해제', '');
-}
-
-function setStatus(text, kind) {
-  const el = $('#fStatus');
-  el.textContent = text;
-  el.dataset.kind = kind || '';
-}
-
-// ---------- 기록 ----------
-function zeroRef() {
-  const n = Math.min(st.live.length, 50);
-  if (!n) return;
-  const s = [0, 0, 0];
-  for (let i = st.live.length - n; i < st.live.length; i++)
-    for (let k = 0; k < 3; k++) s[k] += st.live[i][k];
-  st.zero = s.map(v => v / n);
-  setStatus('기준점 초기화 완료', 'ok');
-}
-
-function start() {
-  if (!$('#fPid').value.trim()) { setStatus('참가자 ID 를 입력하세요 (익명 코드).', 'bad'); return; }
-  st.recording = true; st.rows = []; st.gaps = 0; st.peak = 0; st.t0 = performance.now();
-  const rbox = $('#fResult'); if (rbox) rbox.hidden = true;
-  zeroRef();
-  $('#fRec').disabled = true; $('#fStop').disabled = false; $('#fSave').disabled = true;
-  setStatus('측정 중', 'rec');
-}
-function stop() {
-  st.recording = false;
-  $('#fRec').disabled = false; $('#fStop').disabled = true;
-  $('#fSave').disabled = !st.rows.length;
-  setStatus(`측정 완료 · ${st.rows.length} 샘플`, 'ok');
-  renderResult();
-}
-
-const HEADER = ['elapsed_ms', 'acc_x_g', 'acc_y_g', 'acc_z_g',
-  'lin_x_g', 'lin_y_g', 'lin_z_g', 'gyro_x_dps', 'gyro_y_dps', 'gyro_z_dps'];
-
-function saveCsv() {
-  const meta = [
-    ['participant_id', $('#fPid').value], ['session_id', $('#fSid').value],
-    ['task', $('#fTask').value], ['wrist', $('#fWrist').value],
-    ['recorded_at', new Date().toISOString()],
-    ['note', 'acc_* 는 중력 포함, lin_* 는 중력 제외'],
-  ];
-  const text = meta.map(m => `# ${m[0]}=${m[1]}`).join('\n') + '\n'
-    + HEADER.join(',') + '\n'
-    + st.rows.map(r => r.map(v => typeof v === 'number' ? v.toFixed(5) : v).join(',')).join('\n');
-  const blob = new Blob([text], { type: 'text/csv' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `${$('#fPid').value}_${$('#fSid').value}_${$('#fTask').value}.csv`;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-}
-
-// ---------- CSV 불러오기 ----------
-function parseCsv(text) {
-  const lines = text.trim().split(/\r?\n/).filter(l => !l.startsWith('#'));
-  const head = lines[0].split(',').map(h => h.trim());
-  const col = n => head.indexOf(n);
-  const ti = col('elapsed_ms');
-  // 중력 제외 열이 있으면 그걸, 없으면 acc_*_g 를 쓴다
-  const ax = col('lin_x_g') >= 0 ? ['lin_x_g', 'lin_y_g', 'lin_z_g'] : ['acc_x_g', 'acc_y_g', 'acc_z_g'];
-  const ix = ax.map(col);
-  if (ti < 0 || ix.some(i => i < 0)) throw new Error('elapsed_ms / acc_*_g 열이 필요합니다');
-  const t = [], xyz = [];
-  for (const line of lines.slice(1)) {
-    const c = line.split(',');
-    const tv = +c[ti], v = ix.map(i => +c[i]);
-    if (!Number.isFinite(tv) || v.some(x => !Number.isFinite(x))) continue;
-    t.push(tv / 1000); xyz.push(v);
-  }
-  if (t.length < 64) throw new Error('샘플이 너무 적습니다');
-  const fs = (t.length - 1) / (t[t.length - 1] - t[0]);
-  const dt = t.slice(1).map((v, i) => v - t[i]);
-  const gaps = dt.filter(d => d > 0.04).length;
-  const bs = bandStats(xyz, fs) || { rms: NaN, peakHz: NaN };
-  return { n: t.length, dur: t[t.length - 1] - t[0], fs, gaps, ...bs, xyz };
-}
-
-async function loadFiles(files) {
-  const list = $('#fFiles'); list.innerHTML = '';
-  for (const f of files) {
-    const row = document.createElement('div'); row.className = 'frow';
-    try {
-      const r = parseCsv(await f.text());
-      row.innerHTML = `<b>${f.name}</b>`
-        + `<span>${r.n.toLocaleString()} 샘플 · ${r.dur.toFixed(1)} s · ${r.fs.toFixed(1)} Hz</span>`
-        + `<span>떨림 3–12 Hz RMS <b>${r.rms.toFixed(4)} g</b> · 피크 ${r.peakHz.toFixed(2)} Hz</span>`
-        + `<span class="${r.gaps ? 'bad' : ''}">40 ms 초과 간격 ${r.gaps}</span>`;
-      plotCloud('fLoadPlot', r.xyz, '불러온 파일');
-    } catch (e) {
-      row.innerHTML = `<b>${f.name}</b><span class="bad">읽기 실패 — ${e.message}</span>`;
+  try {
+    if (serialAbort) serialAbort.abort();
+    if (serialReader) {
+      await serialReader.cancel().catch(() => {});
+      try { serialReader.releaseLock(); } catch (e) { /* 이미 해제됨 */ }
     }
-    list.appendChild(row);
+    if (serialPipe) await serialPipe;            // 락이 풀릴 때까지 기다린다
+    if (serialPort) await serialPort.close();
+    setStatus('아두이노 연결 해제', '');
+  } catch (err) {
+    setStatus('연결 해제 실패: ' + err.message, 'bad');
+  } finally {
+    serialAbort = serialReader = serialPipe = serialPort = null;
+    gravity = null;
+    st.connected = false;
+    $('#fSerial').textContent = '아두이노 연결';
+    $('#fRec').disabled = true;
+    $('#fZero').disabled = true;
   }
 }
-
-// ---------- 그림 ----------
-function plotCloud(id, pts, name) {
-  const el = document.getElementById(id); if (!el || !window.Plotly) return;
-  const col = cssv('--pd');
-  const ax = t => ({ title: { text: t, font: { size: 10, color: cssv('--muted') } },
-    gridcolor: cssv('--grid'), zerolinecolor: cssv('--rule'), showbackground: false,
-    tickfont: { size: 9, color: cssv('--faint') } });
-  Plotly.react(id, [{
-    type: 'scatter3d', mode: 'markers',
-    x: pts.map(p => p[0]), y: pts.map(p => p[1]), z: pts.map(p => p[2]),
-    marker: { size: 2, opacity: .7, color: pts.map((_, i) => i),
-      colorscale: [[0, cssv('--grid')], [1, col]], showscale: false },
-    hovertemplate: '%{x:.3f}, %{y:.3f}, %{z:.3f} g<extra></extra>', name,
-  }], {
-    margin: { l: 0, r: 0, t: 0, b: 0 }, paper_bgcolor: 'rgba(0,0,0,0)', showlegend: false,
-    scene: { xaxis: ax('X (g)'), yaxis: ax('Y'), zaxis: ax('Z'), aspectmode: 'cube' },
-  }, { displaylogo: false, responsive: true, displayModeBar: false });
-}
-
 
 // ---------- 실시간 그리기 ----------
 //
