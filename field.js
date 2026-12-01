@@ -257,6 +257,123 @@ async function serialDisconnect() {
   }
 }
 
+function setStatus(text, kind) {
+  const el = $('#fStatus');
+  el.textContent = text;
+  el.dataset.kind = kind || '';
+}
+
+// ---------- 기록 ----------
+function zeroRef() {
+  const n = Math.min(st.live.length, 50);
+  if (!n) return;
+  const s = [0, 0, 0];
+  for (let i = st.live.length - n; i < st.live.length; i++)
+    for (let k = 0; k < 3; k++) s[k] += st.live[i][k];
+  st.zero = s.map(v => v / n);
+  setStatus('기준점 초기화 완료', 'ok');
+}
+
+function start() {
+  if (!$('#fPid').value.trim()) { setStatus('참가자 ID 를 입력하세요 (익명 코드).', 'bad'); return; }
+  st.recording = true; st.rows = []; st.gaps = 0; st.peak = 0; st.t0 = performance.now();
+  const rbox = $('#fResult'); if (rbox) rbox.hidden = true;
+  zeroRef();
+  $('#fRec').disabled = true; $('#fStop').disabled = false; $('#fSave').disabled = true;
+  setStatus('측정 중', 'rec');
+}
+function stop() {
+  st.recording = false;
+  $('#fRec').disabled = false; $('#fStop').disabled = true;
+  $('#fSave').disabled = !st.rows.length;
+  setStatus(`측정 완료 · ${st.rows.length} 샘플`, 'ok');
+  renderResult();
+}
+
+const HEADER = ['elapsed_ms', 'acc_x_g', 'acc_y_g', 'acc_z_g',
+  'lin_x_g', 'lin_y_g', 'lin_z_g', 'gyro_x_dps', 'gyro_y_dps', 'gyro_z_dps'];
+
+function saveCsv() {
+  const meta = [
+    ['participant_id', $('#fPid').value], ['session_id', $('#fSid').value],
+    ['task', $('#fTask').value], ['wrist', $('#fWrist').value],
+    ['recorded_at', new Date().toISOString()],
+    ['note', 'acc_* 는 중력 포함, lin_* 는 중력 제외'],
+  ];
+  const text = meta.map(m => `# ${m[0]}=${m[1]}`).join('\n') + '\n'
+    + HEADER.join(',') + '\n'
+    + st.rows.map(r => r.map(v => typeof v === 'number' ? v.toFixed(5) : v).join(',')).join('\n');
+  const blob = new Blob([text], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${$('#fPid').value}_${$('#fSid').value}_${$('#fTask').value}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// ---------- CSV 불러오기 ----------
+function parseCsv(text) {
+  const lines = text.trim().split(/\r?\n/).filter(l => !l.startsWith('#'));
+  const head = lines[0].split(',').map(h => h.trim());
+  const col = n => head.indexOf(n);
+  const ti = col('elapsed_ms');
+  // 중력 제외 열이 있으면 그걸, 없으면 acc_*_g 를 쓴다
+  const ax = col('lin_x_g') >= 0 ? ['lin_x_g', 'lin_y_g', 'lin_z_g'] : ['acc_x_g', 'acc_y_g', 'acc_z_g'];
+  const ix = ax.map(col);
+  if (ti < 0 || ix.some(i => i < 0)) throw new Error('elapsed_ms / acc_*_g 열이 필요합니다');
+  const t = [], xyz = [];
+  for (const line of lines.slice(1)) {
+    const c = line.split(',');
+    const tv = +c[ti], v = ix.map(i => +c[i]);
+    if (!Number.isFinite(tv) || v.some(x => !Number.isFinite(x))) continue;
+    t.push(tv / 1000); xyz.push(v);
+  }
+  if (t.length < 64) throw new Error('샘플이 너무 적습니다');
+  const fs = (t.length - 1) / (t[t.length - 1] - t[0]);
+  const dt = t.slice(1).map((v, i) => v - t[i]);
+  const gaps = dt.filter(d => d > 0.04).length;
+  const bs = bandStats(xyz, fs) || { rms: NaN, peakHz: NaN };
+  return { n: t.length, dur: t[t.length - 1] - t[0], fs, gaps, ...bs, xyz };
+}
+
+async function loadFiles(files) {
+  const list = $('#fFiles'); list.innerHTML = '';
+  for (const f of files) {
+    const row = document.createElement('div'); row.className = 'frow';
+    try {
+      const r = parseCsv(await f.text());
+      row.innerHTML = `<b>${f.name}</b>`
+        + `<span>${r.n.toLocaleString()} 샘플 · ${r.dur.toFixed(1)} s · ${r.fs.toFixed(1)} Hz</span>`
+        + `<span>떨림 3–12 Hz RMS <b>${r.rms.toFixed(4)} g</b> · 피크 ${r.peakHz.toFixed(2)} Hz</span>`
+        + `<span class="${r.gaps ? 'bad' : ''}">40 ms 초과 간격 ${r.gaps}</span>`;
+      plotCloud('fLoadPlot', r.xyz, '불러온 파일');
+    } catch (e) {
+      row.innerHTML = `<b>${f.name}</b><span class="bad">읽기 실패 — ${e.message}</span>`;
+    }
+    list.appendChild(row);
+  }
+}
+
+// ---------- 그림 ----------
+
+function plotCloud(id, pts, name) {
+  const el = document.getElementById(id); if (!el || !window.Plotly) return;
+  const col = cssv('--pd');
+  const ax = t => ({ title: { text: t, font: { size: 10, color: cssv('--muted') } },
+    gridcolor: cssv('--grid'), zerolinecolor: cssv('--rule'), showbackground: false,
+    tickfont: { size: 9, color: cssv('--faint') } });
+  Plotly.react(id, [{
+    type: 'scatter3d', mode: 'markers',
+    x: pts.map(p => p[0]), y: pts.map(p => p[1]), z: pts.map(p => p[2]),
+    marker: { size: 2, opacity: .7, color: pts.map((_, i) => i),
+      colorscale: [[0, cssv('--grid')], [1, col]], showscale: false },
+    hovertemplate: '%{x:.3f}, %{y:.3f}, %{z:.3f} g<extra></extra>', name,
+  }], {
+    margin: { l: 0, r: 0, t: 0, b: 0 }, paper_bgcolor: 'rgba(0,0,0,0)', showlegend: false,
+    scene: { xaxis: ax('X (g)'), yaxis: ax('Y'), zaxis: ax('Z'), aspectmode: 'cube' },
+  }, { displaylogo: false, responsive: true, displayModeBar: false });
+}
+
 // ---------- 실시간 그리기 ----------
 //
 // 전시에서 중요한 것은 "지금 얼마나 떨리는가"가 눈으로 보이는 것이다. 그래서
